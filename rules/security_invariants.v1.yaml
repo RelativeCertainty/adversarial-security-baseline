@@ -1,0 +1,156 @@
+# Adversarial Security Baseline — Invariant SAST Ruleset (v1)
+# Compatible with Semgrep CLI (`semgrep --config rules/security_invariants.v1.yaml`)
+# and evaluated natively with zero dependencies by `python/invariant_sast.py`.
+
+rules:
+  - id: inv-js-no-innerhtml
+    languages:
+      - javascript
+      - typescript
+      - generic
+    severity: ERROR
+    message: >-
+      Direct DOM HTML injection sink detected (.innerHTML, .outerHTML,
+      insertAdjacentHTML, or document.write). Use textContent, DOM node
+      construction, or a vetted sanitizer instead.
+    metadata:
+      category: security
+      cwe: CWE-79
+      owasp: A03:2021-Injection
+      nist_ssdf: PW.5
+      confidence: HIGH
+    pattern-either:
+      - pattern: $EL.innerHTML = ...
+      - pattern: $EL.outerHTML = ...
+      - pattern: $EL.insertAdjacentHTML(...)
+      - pattern: document.write(...)
+
+  - id: inv-html-no-inline-event-handlers
+    languages:
+      - html
+      - generic
+    severity: ERROR
+    message: >-
+      Inline HTML event handler attribute (on*=) detected. Bind event listeners
+      programmatically in external scripts to enforce strict Content Security Policy.
+    metadata:
+      category: security
+      cwe: CWE-79
+      owasp: A03:2021-Injection
+      nist_ssdf: PW.5
+      confidence: HIGH
+    pattern-regex: '<[a-zA-Z][^>]*\s+on[a-zA-Z]{2,24}\s*='
+
+  - id: inv-py-no-raw-urlopen
+    languages:
+      - python
+    severity: ERROR
+    message: >-
+      Direct urllib.request.urlopen() bypasses centralized SSRF, scheme, port,
+      and redirect controls. Route outbound fetches through an SSRF-validated
+      HTTP client wrapper.
+    metadata:
+      category: security
+      cwe: CWE-918
+      owasp: A10:2021-SSRF
+      nist_ssdf: PW.5
+      confidence: HIGH
+    pattern-either:
+      - pattern: urllib.request.urlopen(...)
+      - pattern: urlopen(...)
+
+  - id: inv-py-no-unsafe-yaml-load
+    languages:
+      - python
+    severity: ERROR
+    message: >-
+      Unsafe YAML deserialization detected. Use yaml.safe_load() or explicitly
+      specify Loader=yaml.SafeLoader / yaml.CSafeLoader.
+    metadata:
+      category: security
+      cwe: CWE-502
+      owasp: A08:2021-Software-and-Data-Integrity-Failures
+      nist_ssdf: PW.5
+      confidence: HIGH
+    pattern-either:
+      - pattern: yaml.unsafe_load(...)
+      - patterns:
+          - pattern: yaml.load(...)
+          - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
+          - pattern-not: yaml.load(..., Loader=yaml.CSafeLoader, ...)
+          - pattern-not: yaml.load(..., Loader=yaml.BaseLoader, ...)
+          - pattern-not: yaml.load(..., Loader=yaml.CBaseLoader, ...)
+
+  - id: inv-py-no-shell-true
+    languages:
+      - python
+    severity: ERROR
+    message: >-
+      Shell command execution (shell=True, os.system, or os.popen) enables
+      command injection. Pass explicit argument arrays directly to the OS
+      process API without invoking a shell.
+    metadata:
+      category: security
+      cwe: CWE-78
+      owasp: A03:2021-Injection
+      nist_ssdf: PW.5
+      confidence: HIGH
+    pattern-either:
+      - pattern: subprocess.$FUNC(..., shell=True, ...)
+      - pattern: os.system(...)
+      - pattern: os.popen(...)
+
+  - id: inv-py-no-eval-exec
+    languages:
+      - python
+    severity: ERROR
+    message: >-
+      Dynamic code execution via eval() or exec() is forbidden by baseline
+      security invariants. Use explicit parsers or ast.literal_eval() for data.
+    metadata:
+      category: security
+      cwe: CWE-95
+      owasp: A03:2021-Injection
+      nist_ssdf: PW.5
+      confidence: HIGH
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+
+  - id: inv-py-no-unbounded-read
+    languages:
+      - python
+    severity: ERROR
+    message: >-
+      Unbounded .read() without a byte limit risks memory exhaustion (DoS) on
+      untrusted streams or responses. Pass an explicit maximum byte count
+      (for example .read(MAX_BYTES)).
+    metadata:
+      category: security
+      cwe: CWE-400
+      owasp: A04:2021-Insecure-Design
+      nist_ssdf: PW.5
+      confidence: MEDIUM
+    pattern: $STREAM.read()
+
+  - id: inv-py-strict-json-no-nan
+    languages:
+      - python
+    severity: ERROR
+    message: >-
+      json.dumps() / json.dump() called without allow_nan=False. RFC 8259 forbids
+      NaN and Infinity tokens; omitting allow_nan=False enables parser differentials
+      across downstream JSON consumers.
+    metadata:
+      category: security
+      cwe: CWE-20
+      owasp: A04:2021-Insecure-Design
+      nist_ssdf: PW.5
+      confidence: HIGH
+    pattern-either:
+      - patterns:
+          - pattern: json.dumps(...)
+          - pattern-not: json.dumps(..., allow_nan=False, ...)
+      - patterns:
+          - pattern: json.dump(...)
+          - pattern-not: json.dump(..., allow_nan=False, ...)

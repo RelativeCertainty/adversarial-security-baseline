@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+receipt-*.json
+go/urlguard/testdata/fuzz/

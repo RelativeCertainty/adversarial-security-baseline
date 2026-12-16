@@ -1,0 +1,70 @@
+name: Adversarial Security Baseline CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python-baseline:
+    name: Python Baseline (${{ matrix.os }} / py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.10", "3.12"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run zero-dependency unittest suite
+        run: python -m unittest discover -s tests -v
+
+      - name: Run invariant SAST and verify SHA-256 receipt
+        shell: bash
+        run: |
+          python python/invariant_sast.py --target python --rules rules/security_invariants.v1.yaml --receipt-out receipt-sast.json
+          python python/invariant_sast.py --verify-receipt receipt-sast.json
+
+      - name: Run deterministic 600-case SSRF property fuzzer
+        run: python python/property_fuzz_template.py --seed 20260401 --cases 600
+
+      - name: Run API/MCP red-team harness template
+        run: python python/redteam_harness_template.py
+
+      - name: Run surgical security-guard mutation audit
+        run: python python/guard_mutator.py --repo-root . --test-target tests.test_baseline.TestSSRFURLGuard
+
+  go-baseline:
+    name: Go SSRF Guard & Fuzz (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+
+      - name: Run Go unit tests with race detector
+        working-directory: go
+        run: go test -race -v ./...
+
+      - name: Run Go native fuzzing (FuzzValidatePublicHTTPSURL)
+        working-directory: go
+        run: go test -fuzz=FuzzValidatePublicHTTPSURL -fuzztime=5s ./urlguard
