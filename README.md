@@ -109,21 +109,24 @@ Every core control runs natively with zero third-party binaries. When your envir
 
 ## CBOM-Optional PQC Risk Scorer (`python/pqc_risk_scorer.py`)
 
-Many vulnerability scanners flag quantum-vulnerable classical cryptography (such as internet-facing `RSA-2048` TLS endpoints) as `CVSS 0.0 / Informational`, burying high-impact Harvest-Now-Decrypt-Later (HNDL) migration risks alongside low-priority hygiene items. `python/pqc_risk_scorer.py` scores generic scanner CSV/JSON findings on a deterministic `0–100` scale without requiring a full Cryptography Bill of Materials (CBOM) up front:
+Many vulnerability scanners flag quantum-vulnerable classical cryptography (such as internet-facing `RSA-2048` TLS endpoints) as `CVSS 0.0 / Informational`, burying high-impact Harvest-Now-Decrypt-Later (HNDL) migration risks alongside low-priority hygiene items. `python/pqc_risk_scorer.py` scores generic scanner CSV/JSON findings on a deterministic, quantum-gated `0–100` scale without requiring a full Cryptography Bill of Materials (CBOM) up front:
 
 ```text
 Weighted_Score = min(100.0, round(
     0.35 * Algorithm_Exposure
-  + 0.25 * HNDL_Data_Horizon
-  + 0.20 * Migration_Deadline
+  + q_factor * (0.25 * HNDL_Data_Horizon + 0.20 * Migration_Deadline)
   + 0.20 * Active_CVE_Escalator,
   2
 ))
 ```
 
-- **Floor Rule 1 (`floor_rule_1_immediate_exploit_or_deprecated`):** If `kev_listed`, `cvss_v4 >= 9.0`, or `algorithm_status == "deprecated_immediate_risk"` (`RSA-1024`, `SHA-1`, `3DES`, `TLS 1.0`, `TLS 1.1`, `MD5`, `RC4`), the score is floored at `>= 90.0` (`CRITICAL`).
-- **Floor Rule 2 (`floor_rule_2_internet_facing_hndl`):** If an internet-facing asset uses `classical_migration_required` crypto with `HNDL_Data_Horizon == 100` and a `2027` or `2030` CNSA 2.0 milestone, the score is floored at `>= 70.0` (`HIGH`).
-- **Severity Bands:** `>= 90` `CRITICAL`, `>= 70` `HIGH`, `>= 40` `MEDIUM`, `< 40` `LOW`.
+- **Quantum-Exposure Gating (`q_factor`):** Ensures already-migrated or quantum-safe assets are never penalized by HNDL or CNSA 2.0 deadlines — `q_factor = 1.0` for `deprecated_immediate_risk`, `classical_migration_required`, and conservative `unknown` fallbacks; `0.50` for `AES-128` / `SHA-256` under commercial Grover scrutiny; `0.25` for `hybrid_ready`; and `0.0` for finalized `pqc_ready` (`ML-KEM`, `ML-DSA`, `SLH-DSA`, `LMS`, `XMSS`) and `symmetric_quantum_safe` (`AES-256`, `SHA-384`, `SHA-512`, `ChaCha20-Poly1305`).
+- **Primitive-Role & Sensitivity Precedence + Explicit Mosca (`X + Y > Z`):** Public non-sensitive data (`sensitive=False`) and non-confidentiality primitives (`primitive_role` of `authentication` for pure signing keys such as `ECDSA-P256`/`Ed25519`/`ML-DSA` or `symmetric_hash` for `AES`/`SHA`) have zero HNDL confidentiality risk (`HNDL = 0.0`). Confidentiality assets evaluate `X + Y > Z` (`data_retention_years + migration_lead_years > crqc_horizon_years`, default `Y = 2.0`, `Z = 7.0`), scoring `100.0` when internet-facing and Mosca-exposed, `55.0` for `>= 2.0` yr retention, and `0.0` for ephemeral (`< 2.0` yr) workloads.
+- **Compliance Profiles (`--compliance-profile`):** Defaults to `nist_commercial` (NIST FIPS 203/204/205). Selecting `nsa_cnsa2` strictly enforces CNSA 2.0 Category-5 primitives (`ML-KEM-1024`, `ML-DSA-87`, `SLH-DSA-256`, `LMS`, `XMSS`, `AES-256`, `SHA-384`, `SHA-512`) and flags non-Category-5 parameter sets (`ML-KEM-768`, `ML-DSA-65`, `AES-128`, `SHA-256`) and pre-FIPS drafts (`Kyber`, `Dilithium`, `FN-DSA`).
+- **Floor Rule 1 (`floor_rule_1_immediate_exploit_or_deprecated`):** If `kev_listed`, `cvss_v4 >= 9.0`, or `algorithm_status == "deprecated_immediate_risk"` (`RSA-512`/`768`/`1024`, `DSA`, `SHA-1`, `DES`/`3DES`, `SSLv3`, `TLS 1.0`, `TLS 1.1`, `MD5`, `RC4`), the score is floored at `>= 90.0` (`CRITICAL`).
+- **Floor Rule 2 (`floor_rule_2_internet_facing_hndl`):** Triggers `>= 70.0` (`HIGH`) only when `internet_facing=True`, `sensitive=True`, `primitive_role == "confidentiality"`, `algorithm_status == "classical_migration_required"`, `HNDL_Data_Horizon == 100.0`, and `cnsa2_milestone in {"2027", "2030"}`.
+- **Canonical Worked Examples (`--demo`):** Asset A (public `RSA-2048` portal, 7 yr, `2030`) scores `66.25 -> 70.00 HIGH` via Floor Rule 2; Asset B (internal ephemeral `RSA-2048` cache, `2033`) scores `36.25 LOW`; Asset C (legacy `RSA-1024` + `CVSS 9.1`) scores `98.20 CRITICAL` via Floor Rule 1; Asset D (migrated `ML-KEM-1024` internet-facing gateway, 7 yr, `2027`) scores `0.00 LOW`.
+- **Severity Bands & Recomputable Receipts:** `>= 90` `CRITICAL`, `>= 70` `HIGH`, `>= 40` `MEDIUM`, `< 40` `LOW`. `--verify-receipt` validates SHA-256 integrity digests *and* deterministically recomputes every asset score, severity, and floor rule directly from stored inputs, failing closed against score forgery even with recomputed hashes.
 
 ### Cited Public Standards
 
