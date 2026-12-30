@@ -44,6 +44,15 @@ type ValidatedURL struct {
 	ResolvedIPs   []netip.Addr
 }
 
+// ValidatedEgressBinding binds a verified public-HTTPS URL to its canonical
+// HTTP Host header and TLS SNI ServerName to block shared-IP domain fronting
+// and Host/SNI mismatch egress bypasses.
+type ValidatedEgressBinding struct {
+	URL        ValidatedURL
+	HostHeader string
+	TLSSNI     string
+}
+
 // LookupFunc resolves a hostname to IP addresses for DNS-rebinding protection.
 type LookupFunc func(ctx context.Context, host string) ([]netip.Addr, error)
 
@@ -529,4 +538,170 @@ func DefaultLookup(ctx context.Context, host string) ([]netip.Addr, error) {
 		out = append(out, addr)
 	}
 	return out, nil
+}
+
+func checkHeaderTokenChars(raw, fieldName string) error {
+	if raw == "" {
+		return &ValidationError{Code: "empty_" + fieldName, Message: fieldName + " must be non-empty"}
+	}
+	if len(raw) > 260 {
+		return &ValidationError{Code: fieldName + "_too_long", Message: fieldName + " exceeds maximum length"}
+	}
+	if strings.TrimSpace(raw) != raw {
+		return &ValidationError{Code: fieldName + "_outer_whitespace", Message: fieldName + " must not have leading or trailing whitespace"}
+	}
+	for _, r := range raw {
+		if r <= 0x1F || r == 0x7F || unicode.IsControl(r) {
+			return &ValidationError{Code: fieldName + "_control_char", Message: "Control characters are forbidden in " + fieldName}
+		}
+		if isBiDiOrFormat(r) {
+			return &ValidationError{Code: fieldName + "_bidi_char", Message: "Unicode BiDi/format characters are forbidden in " + fieldName}
+		}
+		if unicode.IsSpace(r) || r == '\\' || r == '@' || r == '/' || r == '?' || r == '#' {
+			return &ValidationError{Code: "invalid_" + fieldName + "_chars", Message: fieldName + " contains forbidden delimiter or whitespace characters"}
+		}
+	}
+	return nil
+}
+
+func parseHostHeader(raw string) (string, error) {
+	if err := checkHeaderTokenChars(raw, "host_header"); err != nil {
+		return "", err
+	}
+	isBracketedV6 := strings.HasPrefix(raw, "[")
+	var hostPart string
+	portNum := AllowedPort
+
+	if isBracketedV6 {
+		closeIdx := strings.IndexByte(raw, ']')
+		if closeIdx == -1 {
+			return "", &ValidationError{Code: "malformed_host_header", Message: "Unclosed IPv6 bracket in Host header"}
+		}
+		hostPart = raw[1:closeIdx]
+		rest := raw[closeIdx+1:]
+		if rest != "" {
+			if !strings.HasPrefix(rest, ":") || len(rest) == 1 {
+				return "", &ValidationError{Code: "host_header_port_not_443", Message: "Malformed port in Host header"}
+			}
+			p, err := strconv.Atoi(rest[1:])
+			if err != nil {
+				return "", &ValidationError{Code: "host_header_port_not_443", Message: "Non-numeric port in Host header"}
+			}
+			portNum = p
+		}
+	} else {
+		if strings.Count(raw, ":") > 1 {
+			return "", &ValidationError{Code: "malformed_host_header", Message: "Multiple colons in non-bracketed Host header"}
+		}
+		if colonIdx := strings.IndexByte(raw, ':'); colonIdx != -1 {
+			hostPart = raw[:colonIdx]
+			portStr := raw[colonIdx+1:]
+			if portStr == "" {
+				return "", &ValidationError{Code: "host_header_port_not_443", Message: "Empty port in Host header"}
+			}
+			p, err := strconv.Atoi(portStr)
+			if err != nil {
+				return "", &ValidationError{Code: "host_header_port_not_443", Message: "Non-numeric port in Host header"}
+			}
+			portNum = p
+		} else {
+			hostPart = raw
+		}
+	}
+
+	if portNum != AllowedPort {
+		return "", &ValidationError{Code: "host_header_port_not_443", Message: "HTTP Host header port must be 443 when specified"}
+	}
+	return validateHost(hostPart, isBracketedV6)
+}
+
+func parseTLSSNI(raw string) (string, error) {
+	if err := checkHeaderTokenChars(raw, "tls_sni"); err != nil {
+		return "", err
+	}
+	if strings.ContainsAny(raw, ":[]") {
+		return "", &ValidationError{Code: "invalid_tls_sni", Message: "TLS SNI ServerName must be a bare DNS hostname without ports or brackets"}
+	}
+	normalized, err := validateHost(raw, false)
+	if err != nil {
+		return "", err
+	}
+	if _, ipErr := netip.ParseAddr(normalized); ipErr == nil {
+		return "", &ValidationError{Code: "sni_ip_literal_forbidden", Message: "RFC 6066 forbids IP address literals in TLS SNI ServerName"}
+	}
+	return normalized, nil
+}
+
+// ValidateEgressBinding validates rawURL (optionally resolving DNS via lookup)
+// and enforces that any caller-supplied HTTP Host header and TLS SNI ServerName
+// bind strictly to the validated URL host. Empty hostHeader or tlsSNI values
+// default to the canonical URL host, except TLS SNI is omitted for IP literals
+// per RFC 6066 and any non-empty SNI on an IP literal is rejected.
+//
+// Callers must still pin resolved IPs at socket dial time and enforce peer TLS
+// certificate SAN verification at the transport layer to close shared-IP
+// virtual-host routing and TOCTOU DNS rebinding completely.
+func ValidateEgressBinding(
+	ctx context.Context,
+	rawURL string,
+	hostHeader string,
+	tlsSNI string,
+	lookup LookupFunc,
+) (ValidatedEgressBinding, error) {
+	validated, err := ValidatePublicHTTPSURLWithLookup(ctx, rawURL, lookup)
+	if err != nil {
+		return ValidatedEgressBinding{}, err
+	}
+
+	_, isIP := netip.ParseAddr(validated.Host)
+	isIPLiteral := isIP == nil
+
+	canonicalHostHeader := validated.Host
+	if strings.ContainsRune(validated.Host, ':') {
+		canonicalHostHeader = "[" + validated.Host + "]"
+	}
+
+	if hostHeader != "" {
+		normalizedHeader, err := parseHostHeader(hostHeader)
+		if err != nil {
+			return ValidatedEgressBinding{}, err
+		}
+		if normalizedHeader != validated.Host {
+			return ValidatedEgressBinding{}, &ValidationError{
+				Code:    "host_header_mismatch",
+				Message: "HTTP Host header must match the validated URL host",
+			}
+		}
+	}
+
+	var boundSNI string
+	if isIPLiteral {
+		if tlsSNI != "" {
+			return ValidatedEgressBinding{}, &ValidationError{
+				Code:    "sni_forbidden_for_ip_literal",
+				Message: "TLS SNI must be omitted when connecting to an IP literal",
+			}
+		}
+		boundSNI = ""
+	} else if tlsSNI == "" {
+		boundSNI = validated.Host
+	} else {
+		normalizedSNI, err := parseTLSSNI(tlsSNI)
+		if err != nil {
+			return ValidatedEgressBinding{}, err
+		}
+		if normalizedSNI != validated.Host {
+			return ValidatedEgressBinding{}, &ValidationError{
+				Code:    "tls_sni_mismatch",
+				Message: "TLS SNI ServerName must match the validated URL host",
+			}
+		}
+		boundSNI = normalizedSNI
+	}
+
+	return ValidatedEgressBinding{
+		URL:        validated,
+		HostHeader: canonicalHostHeader,
+		TLSSNI:     boundSNI,
+	}, nil
 }

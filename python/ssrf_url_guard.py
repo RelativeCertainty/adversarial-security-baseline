@@ -13,6 +13,8 @@ and agent tool gateways. Blocks:
 - IPv4-mapped IPv6 (`::ffff:127.0.0.1`), NAT64 (`64:ff9b::/96`), 6to4, Teredo,
   and IPv6 zone identifiers (`%eth0`)
 - Localhost / `.local` / `.internal` / metadata hostnames and trailing dots
+- Mismatched HTTP `Host` headers and TLS SNI `ServerName` values (shared-IP /
+  domain-fronting egress bypasses)
 """
 
 from __future__ import annotations
@@ -129,6 +131,15 @@ class ValidatedURL:
     port: int
     path: str
     resolved_ips: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ValidatedEgressBinding:
+    """Validated public-HTTPS URL bound to matching HTTP Host and TLS SNI values."""
+
+    url: ValidatedURL
+    host_header: str
+    tls_sni: str
 
 
 def _check_raw_characters(raw_url: str) -> None:
@@ -392,4 +403,150 @@ def validate_public_https_url(
         port=ALLOWED_PORT,
         path=normalized_path,
         resolved_ips=resolved_ips,
+    )
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def _check_header_token_chars(raw_value: str, field_name: str) -> None:
+    if not isinstance(raw_value, str) or not raw_value:
+        raise URLValidationError(f"empty_{field_name}", f"{field_name} must be a non-empty string.")
+    if len(raw_value) > 260:
+        raise URLValidationError(f"{field_name}_too_long", f"{field_name} exceeds maximum length.")
+    if raw_value != raw_value.strip():
+        raise URLValidationError(
+            f"{field_name}_outer_whitespace",
+            f"{field_name} must not have leading/trailing whitespace.",
+        )
+    if any(ch in raw_value for ch in ("\\", "@", "/", "?", "#")) or any(
+        ch.isspace() for ch in raw_value
+    ):
+        raise URLValidationError(
+            f"invalid_{field_name}_chars",
+            f"{field_name} contains forbidden delimiter or whitespace characters.",
+        )
+    for ch in raw_value:
+        codepoint = ord(ch)
+        if codepoint <= 0x1F or codepoint == 0x7F or unicodedata.category(ch) == "Cc":
+            raise URLValidationError(
+                f"{field_name}_control_char",
+                f"Control characters are forbidden in {field_name}.",
+            )
+        if ch in BIDI_CHARS or unicodedata.category(ch) == "Cf":
+            raise URLValidationError(
+                f"{field_name}_bidi_char",
+                f"Unicode BiDi/format characters are forbidden in {field_name}.",
+            )
+
+
+def _parse_host_header(raw_host_header: str) -> str:
+    _check_header_token_chars(raw_host_header, "host_header")
+    is_bracketed_v6 = raw_host_header.startswith("[")
+    port_num = ALLOWED_PORT
+    if is_bracketed_v6:
+        close_idx = raw_host_header.find("]")
+        if close_idx == -1:
+            raise URLValidationError("malformed_host_header", "Unclosed IPv6 bracket in Host header.")
+        host_part = raw_host_header[1:close_idx]
+        remainder = raw_host_header[close_idx + 1 :]
+        if remainder:
+            if not remainder.startswith(":") or len(remainder) == 1 or not remainder[1:].isdigit():
+                raise URLValidationError("host_header_port_not_443", "Malformed port in Host header.")
+            port_num = int(remainder[1:])
+    else:
+        if raw_host_header.count(":") > 1:
+            raise URLValidationError("malformed_host_header", "Multiple colons in non-bracketed Host header.")
+        if ":" in raw_host_header:
+            host_part, port_str = raw_host_header.split(":", 1)
+            if not port_str or not port_str.isdigit():
+                raise URLValidationError("host_header_port_not_443", "Malformed port in Host header.")
+            port_num = int(port_str)
+        else:
+            host_part = raw_host_header
+
+    if port_num != ALLOWED_PORT:
+        raise URLValidationError(
+            "host_header_port_not_443",
+            "HTTP Host header port must be 443 when specified.",
+        )
+    return _validate_hostname_or_ip(host_part, is_bracketed_v6=is_bracketed_v6)
+
+
+def _parse_tls_sni(raw_sni: str) -> str:
+    _check_header_token_chars(raw_sni, "tls_sni")
+    if any(ch in raw_sni for ch in (":", "[", "]")):
+        raise URLValidationError(
+            "invalid_tls_sni",
+            "TLS SNI ServerName must be a bare DNS hostname without ports or brackets.",
+        )
+    normalized_sni = _validate_hostname_or_ip(raw_sni, is_bracketed_v6=False)
+    if _is_ip_literal(normalized_sni):
+        raise URLValidationError(
+            "sni_ip_literal_forbidden",
+            "RFC 6066 forbids IP address literals in TLS SNI ServerName.",
+        )
+    return normalized_sni
+
+
+def validate_egress_request_binding(
+    raw_url: str,
+    *,
+    host_header: str | None = None,
+    tls_sni: str | None = None,
+    resolve_dns: bool = False,
+    resolver: ResolverFn | None = None,
+) -> ValidatedEgressBinding:
+    """Validate an outbound HTTPS URL and bind HTTP Host + TLS SNI strictly to its host.
+
+    Defends against domain-fronting and shared-IP virtual-host routing bypasses
+    where an agent targets an allowlisted URL/IP while supplying a mismatched
+    HTTP `Host` header or TLS SNI `ServerName`. Callers must still pin resolved
+    IPs at socket dial time and verify peer TLS certificate SANs at the
+    transport layer to close TOCTOU DNS rebinding and shared-IP routing fully.
+    """
+    validated = validate_public_https_url(
+        raw_url, resolve_dns=resolve_dns, resolver=resolver
+    )
+    is_ip = _is_ip_literal(validated.host)
+    canonical_host_header = (
+        f"[{validated.host}]" if ":" in validated.host else validated.host
+    )
+
+    if host_header is not None:
+        normalized_host_header = _parse_host_header(host_header)
+        if normalized_host_header != validated.host:
+            raise URLValidationError(
+                "host_header_mismatch",
+                "HTTP Host header must match the validated URL host.",
+            )
+
+    if is_ip:
+        if tls_sni is not None and tls_sni != "":
+            raise URLValidationError(
+                "sni_forbidden_for_ip_literal",
+                "TLS SNI must be omitted when connecting to an IP literal.",
+            )
+        bound_sni = ""
+    else:
+        if tls_sni is None:
+            bound_sni = validated.host
+        else:
+            normalized_sni = _parse_tls_sni(tls_sni)
+            if normalized_sni != validated.host:
+                raise URLValidationError(
+                    "tls_sni_mismatch",
+                    "TLS SNI ServerName must match the validated URL host.",
+                )
+            bound_sni = normalized_sni
+
+    return ValidatedEgressBinding(
+        url=validated,
+        host_header=canonical_host_header,
+        tls_sni=bound_sni,
     )

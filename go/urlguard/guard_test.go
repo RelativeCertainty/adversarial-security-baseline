@@ -139,6 +139,182 @@ func TestValidatePublicHTTPSURLWithLookup_DNSRebindingGuard(t *testing.T) {
 	}
 }
 
+func TestValidateEgressBinding_Valid(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		rawURL     string
+		hostHeader string
+		tlsSNI     string
+		wantHeader string
+		wantSNI    string
+	}{
+		{
+			name:       "defaults from canonical URL",
+			rawURL:     "https://API.Example.ORG:443/v1/status",
+			hostHeader: "",
+			tlsSNI:     "",
+			wantHeader: "api.example.org",
+			wantSNI:    "api.example.org",
+		},
+		{
+			name:       "matching mixed-case Host with 443 and matching SNI",
+			rawURL:     "https://api.example.org/v1/status",
+			hostHeader: "API.Example.ORG:443",
+			tlsSNI:     "API.Example.ORG",
+			wantHeader: "api.example.org",
+			wantSNI:    "api.example.org",
+		},
+		{
+			name:       "public IPv4 literal with matching Host and omitted SNI",
+			rawURL:     "https://93.184.216.34/status",
+			hostHeader: "93.184.216.34:443",
+			tlsSNI:     "",
+			wantHeader: "93.184.216.34",
+			wantSNI:    "",
+		},
+		{
+			name:       "public IPv6 literal with matching bracketed Host and omitted SNI",
+			rawURL:     "https://[2606:2800:220:1:248:1893:25c8:1946]/health",
+			hostHeader: "[2606:2800:220:1:248:1893:25c8:1946]:443",
+			tlsSNI:     "",
+			wantHeader: "[2606:2800:220:1:248:1893:25c8:1946]",
+			wantSNI:    "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ValidateEgressBinding(context.Background(), tc.rawURL, tc.hostHeader, tc.tlsSNI, nil)
+			if err != nil {
+				t.Fatalf("expected valid egress binding, got error: %v", err)
+			}
+			if got.HostHeader != tc.wantHeader {
+				t.Errorf("HostHeader = %q, want %q", got.HostHeader, tc.wantHeader)
+			}
+			if got.TLSSNI != tc.wantSNI {
+				t.Errorf("TLSSNI = %q, want %q", got.TLSSNI, tc.wantSNI)
+			}
+		})
+	}
+}
+
+func TestValidateEgressBinding_Blocked(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		rawURL     string
+		hostHeader string
+		tlsSNI     string
+		wantCode   string
+	}{
+		{
+			name:       "mismatched HTTP Host header (domain fronting)",
+			rawURL:     "https://api.example.org/v1/status",
+			hostHeader: "internal-admin.example.org",
+			tlsSNI:     "api.example.org",
+			wantCode:   "host_header_mismatch",
+		},
+		{
+			name:       "mismatched TLS SNI ServerName",
+			rawURL:     "https://api.example.org/v1/status",
+			hostHeader: "api.example.org",
+			tlsSNI:     "cdn-edge.example.org",
+			wantCode:   "tls_sni_mismatch",
+		},
+		{
+			name:       "non-443 port in HTTP Host header",
+			rawURL:     "https://api.example.org/v1/status",
+			hostHeader: "api.example.org:8443",
+			tlsSNI:     "api.example.org",
+			wantCode:   "host_header_port_not_443",
+		},
+		{
+			name:       "CRLF injection in HTTP Host header",
+			rawURL:     "https://api.example.org/v1/status",
+			hostHeader: "api.example.org\r\nX-Injected: 1",
+			tlsSNI:     "api.example.org",
+			wantCode:   "host_header_control_char",
+		},
+		{
+			name:       "trailing dot in HTTP Host header",
+			rawURL:     "https://api.example.org/v1/status",
+			hostHeader: "api.example.org.",
+			tlsSNI:     "api.example.org",
+			wantCode:   "trailing_dot_host",
+		},
+		{
+			name:       "port included in TLS SNI",
+			rawURL:     "https://api.example.org/v1/status",
+			hostHeader: "api.example.org",
+			tlsSNI:     "api.example.org:443",
+			wantCode:   "invalid_tls_sni",
+		},
+		{
+			name:       "non-empty SNI on IP literal URL (shared-IP routing bypass)",
+			rawURL:     "https://93.184.216.34/status",
+			hostHeader: "93.184.216.34",
+			tlsSNI:     "hidden.example.org",
+			wantCode:   "sni_forbidden_for_ip_literal",
+		},
+		{
+			name:       "mismatched Host header on IP literal URL",
+			rawURL:     "https://93.184.216.34/status",
+			hostHeader: "hidden.example.org",
+			tlsSNI:     "",
+			wantCode:   "host_header_mismatch",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ValidateEgressBinding(context.Background(), tc.rawURL, tc.hostHeader, tc.tlsSNI, nil)
+			if err == nil {
+				t.Fatalf("expected error %q, but accepted binding %+v", tc.wantCode, got)
+			}
+			vErr, ok := err.(*ValidationError)
+			if !ok {
+				t.Fatalf("expected *ValidationError, got %T: %v", err, err)
+			}
+			if vErr.Code != tc.wantCode {
+				t.Errorf("error code = %q, want %q (%v)", vErr.Code, tc.wantCode, err)
+			}
+		})
+	}
+}
+
+func FuzzValidateEgressBinding(f *testing.F) {
+	f.Add("https://api.example.org/v1/status", "api.example.org", "api.example.org")
+	f.Add("https://api.example.org/v1/status", "other.example.org", "api.example.org")
+	f.Add("https://api.example.org/v1/status", "api.example.org", "other.example.org")
+	f.Add("https://93.184.216.34/status", "93.184.216.34", "hidden.example.org")
+	f.Add("https://93.184.216.34/status", "93.184.216.34:443", "")
+
+	f.Fuzz(func(t *testing.T, rawURL, hostHeader, tlsSNI string) {
+		res, err := ValidateEgressBinding(context.Background(), rawURL, hostHeader, tlsSNI, nil)
+		if err != nil {
+			return
+		}
+		_, ipErr := netip.ParseAddr(res.URL.Host)
+		isIP := ipErr == nil
+		expectedHeader := res.URL.Host
+		if strings.ContainsRune(res.URL.Host, ':') {
+			expectedHeader = "[" + res.URL.Host + "]"
+		}
+		if res.HostHeader != expectedHeader {
+			t.Fatalf("HostHeader mismatch: got %q want %q", res.HostHeader, expectedHeader)
+		}
+		if isIP && res.TLSSNI != "" {
+			t.Fatalf("expected empty TLSSNI for IP literal %q, got %q", res.URL.Host, res.TLSSNI)
+		}
+		if !isIP && res.TLSSNI != res.URL.Host {
+			t.Fatalf("TLSSNI mismatch: got %q want %q", res.TLSSNI, res.URL.Host)
+		}
+	})
+}
+
 func FuzzValidatePublicHTTPSURL(f *testing.F) {
 	seeds := []string{
 		"https://example.com/v1/health",

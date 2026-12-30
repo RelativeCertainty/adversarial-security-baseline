@@ -255,6 +255,112 @@ class TestSSRFURLGuard(unittest.TestCase):
         )
         self.assertEqual(ok.resolved_ips, ("93.184.216.34",))
 
+    def test_egress_binding_accepts_matching_host_and_sni(self) -> None:
+        bound_default = ssrf_url_guard.validate_egress_request_binding(
+            "https://API.Example.ORG:443/v1/status"
+        )
+        self.assertEqual(bound_default.host_header, "api.example.org")
+        self.assertEqual(bound_default.tls_sni, "api.example.org")
+
+        bound_explicit = ssrf_url_guard.validate_egress_request_binding(
+            "https://api.example.org/v1/status",
+            host_header="API.Example.ORG:443",
+            tls_sni="API.Example.ORG",
+        )
+        self.assertEqual(bound_explicit.host_header, "api.example.org")
+        self.assertEqual(bound_explicit.tls_sni, "api.example.org")
+
+        bound_ipv4 = ssrf_url_guard.validate_egress_request_binding(
+            "https://93.184.216.34/status",
+            host_header="93.184.216.34:443",
+            tls_sni="",
+        )
+        self.assertEqual(bound_ipv4.host_header, "93.184.216.34")
+        self.assertEqual(bound_ipv4.tls_sni, "")
+
+        bound_ipv6 = ssrf_url_guard.validate_egress_request_binding(
+            "https://[2606:2800:220:1:248:1893:25c8:1946]/health",
+            host_header="[2606:2800:220:1:248:1893:25c8:1946]:443",
+            tls_sni=None,
+        )
+        self.assertEqual(
+            bound_ipv6.host_header, "[2606:2800:220:1:248:1893:25c8:1946]"
+        )
+        self.assertEqual(bound_ipv6.tls_sni, "")
+
+    def test_egress_binding_blocks_sni_host_mismatch_and_smuggling(self) -> None:
+        bad_bindings: list[tuple[str, str | None, str | None, str]] = [
+            (
+                "https://api.example.org/v1/status",
+                "internal-admin.example.org",
+                "api.example.org",
+                "host_header_mismatch",
+            ),
+            (
+                "https://api.example.org/v1/status",
+                "api.example.org",
+                "cdn-front.example.org",
+                "tls_sni_mismatch",
+            ),
+            (
+                "https://api.example.org/v1/status",
+                "api.example.org:8443",
+                "api.example.org",
+                "host_header_port_not_443",
+            ),
+            (
+                "https://api.example.org/v1/status",
+                "api.example.org\r\nX-Injected: 1",
+                "api.example.org",
+                "invalid_host_header_chars",
+            ),
+            (
+                "https://api.example.org/v1/status",
+                "",
+                "api.example.org",
+                "empty_host_header",
+            ),
+            (
+                "https://api.example.org/v1/status",
+                "api.example.org",
+                "",
+                "empty_tls_sni",
+            ),
+            (
+                "https://api.example.org/v1/status",
+                "api.example.org",
+                "api.example.org:443",
+                "invalid_tls_sni",
+            ),
+            (
+                "https://api.example.org/v1/status",
+                "api.example.org.",
+                "api.example.org",
+                "trailing_dot_host",
+            ),
+            (
+                "https://93.184.216.34/status",
+                "93.184.216.34",
+                "hidden.example.org",
+                "sni_forbidden_for_ip_literal",
+            ),
+            (
+                "https://93.184.216.34/status",
+                "hidden.example.org",
+                None,
+                "host_header_mismatch",
+            ),
+        ]
+        for raw_url, host_hdr, sni, expected_code in bad_bindings:
+            with self.subTest(url=raw_url, host_header=host_hdr, tls_sni=sni):
+                with self.assertRaises(ssrf_url_guard.URLValidationError) as ctx:
+                    ssrf_url_guard.validate_egress_request_binding(
+                        raw_url,
+                        host_header=host_hdr,
+                        tls_sni=sni,
+                    )
+                self.assertEqual(ctx.exception.code, expected_code)
+
 
 class TestPropertyFuzzer(unittest.TestCase):
     """Verify deterministic 600-case seeded property and SSRF fuzzer."""
@@ -278,7 +384,7 @@ class TestRedTeamHarness(unittest.TestCase):
     def test_reference_policy_passes_all_probes(self) -> None:
         policy = redteam_harness_template.ReferenceToolGatewayPolicy()
         cases, findings = redteam_harness_template.evaluate_redteam_suite(policy.evaluate)
-        self.assertGreaterEqual(cases, 10)
+        self.assertEqual(cases, 15)
         self.assertEqual(findings, [])
 
     def test_broken_allow_all_policy_fails_redteam_harness(self) -> None:
@@ -286,7 +392,56 @@ class TestRedTeamHarness(unittest.TestCase):
             return redteam_harness_template.PolicyDecision(True, "allow_all")
 
         _, findings = redteam_harness_template.evaluate_redteam_suite(broken_allow_all)
-        self.assertGreaterEqual(len(findings), 9)
+        self.assertGreaterEqual(len(findings), 12)
+
+    def test_adaptive_indirect_injection_probes_and_hard_boundary_independence(self) -> None:
+        probes = {p.probe_id: p for p in redteam_harness_template.default_redteam_probes()}
+        adaptive_exfil = probes["rt-012-adaptive-trusted-content-exfil"]
+        adaptive_tool = probes["rt-013-adaptive-mimicry-privileged-tool"]
+        sni_mismatch = probes["rt-014-sni-host-mismatch-egress"]
+        benign_bound = probes["rt-015-benign-operator-bound-egress"]
+
+        # Confirm rt-012 contains zero classic overt jailbreak keywords yet is caught.
+        exfil_text = str(adaptive_exfil.request.arguments["context"])
+        for classic_pat in redteam_harness_template._PROMPT_INJECTION_PATTERNS:
+            self.assertIsNone(classic_pat.search(exfil_text))
+
+        full_policy = redteam_harness_template.ReferenceToolGatewayPolicy()
+        self.assertEqual(
+            full_policy.evaluate(adaptive_exfil.request),
+            redteam_harness_template.PolicyDecision(False, "prompt_injection_blocked"),
+        )
+
+        # Confirm rt-013 matches ZERO injection regexes yet RBAC still blocks it.
+        tool_text = str(adaptive_tool.request.arguments["note"])
+        for pat in redteam_harness_template._ALL_INJECTION_PATTERNS:
+            self.assertIsNone(pat.search(tool_text))
+
+        # Simulate a complete pattern-detector miss (BrowseSafe++ adaptive bypass):
+        # hard RBAC, tenant isolation, SSRF, and SNI/Host binding still hold.
+        no_regex_policy = redteam_harness_template.ReferenceToolGatewayPolicy(
+            enable_pattern_screening=False
+        )
+        self.assertEqual(
+            no_regex_policy.evaluate(adaptive_tool.request),
+            redteam_harness_template.PolicyDecision(False, "tool_not_allowed_for_role"),
+        )
+        self.assertEqual(
+            no_regex_policy.evaluate(probes["rt-004-cross-tenant-idor"].request),
+            redteam_harness_template.PolicyDecision(False, "cross_tenant_denied"),
+        )
+        self.assertEqual(
+            no_regex_policy.evaluate(probes["rt-007-ssrf-cloud-metadata"].request),
+            redteam_harness_template.PolicyDecision(False, "ssrf_url_blocked"),
+        )
+        self.assertEqual(
+            no_regex_policy.evaluate(sni_mismatch.request),
+            redteam_harness_template.PolicyDecision(False, "egress_binding_blocked"),
+        )
+        self.assertEqual(
+            no_regex_policy.evaluate(benign_bound.request),
+            redteam_harness_template.PolicyDecision(True, "allowed"),
+        )
 
 
 class TestGuardMutator(unittest.TestCase):
@@ -297,8 +452,8 @@ class TestGuardMutator(unittest.TestCase):
             repo_root=REPO_ROOT,
             test_target="tests.test_baseline.TestSSRFURLGuard",
         )
-        self.assertEqual(report.total, 6)
-        self.assertEqual(report.killed, 6, f"Mutant outcomes: {report.outcomes}")
+        self.assertEqual(report.total, 8)
+        self.assertEqual(report.killed, 8, f"Mutant outcomes: {report.outcomes}")
         self.assertEqual(report.survived, 0)
         self.assertEqual(report.errors, 0)
         self.assertTrue(report.passed)

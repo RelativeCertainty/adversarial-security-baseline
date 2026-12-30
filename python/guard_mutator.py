@@ -135,6 +135,22 @@ def default_ssrf_guard_mutations() -> tuple[GuardMutation, ...]:
             description="Disable dot-segment path traversal check",
             control_area="path_traversal",
         ),
+        GuardMutation(
+            mutation_id="mut-disable-host-header-binding",
+            relative_path="python/ssrf_url_guard.py",
+            target_snippet='        if normalized_host_header != validated.host:\n            raise URLValidationError(\n                "host_header_mismatch",\n                "HTTP Host header must match the validated URL host.",\n            )',
+            mutated_snippet='        if False and normalized_host_header != validated.host:\n            raise URLValidationError(\n                "host_header_mismatch",\n                "HTTP Host header must match the validated URL host.",\n            )',
+            description="Disable HTTP Host header binding against validated URL host",
+            control_area="egress_host_binding",
+        ),
+        GuardMutation(
+            mutation_id="mut-disable-tls-sni-binding",
+            relative_path="python/ssrf_url_guard.py",
+            target_snippet='            if normalized_sni != validated.host:\n                raise URLValidationError(\n                    "tls_sni_mismatch",\n                    "TLS SNI ServerName must match the validated URL host.",\n                )',
+            mutated_snippet='            if False and normalized_sni != validated.host:\n                raise URLValidationError(\n                    "tls_sni_mismatch",\n                    "TLS SNI ServerName must match the validated URL host.",\n                )',
+            description="Disable TLS SNI ServerName binding against validated URL host",
+            control_area="egress_sni_binding",
+        ),
     )
 
 
